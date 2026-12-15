@@ -1,6 +1,7 @@
 import { execFile, execFileSync } from 'node:child_process'
 import type { Link } from '@autopilot/contracts'
-import { existsSync } from 'node:fs'
+import { existsSync, mkdirSync, rmSync } from 'node:fs'
+import { dirname } from 'node:path'
 
 /** A folder git knows as a checkout: what a workstream's `repo` must be for worktrees. */
 export const isGitCheckout = (path: string): boolean => {
@@ -47,18 +48,85 @@ export const worktreesOf = (path: string): { dir: string; branch: string | null 
   }
 }
 
-/** The branch a pull request comes from, asked of GitHub; null when `gh` cannot say. */
-export const pullRequestBranch = (url: string): string | null => {
+/** What Auto-fix needs to know of a pull request: its branch, whether it is the owner's, whether it is open. */
+export type PullRequestHead = { branch: string; mine: boolean; open: boolean }
+
+let viewer: string | null | undefined
+/** Who `gh` is signed in as, asked once. */
+const ghLogin = (): string | null => {
+  if (viewer !== undefined) return viewer
   try {
-    const out = execFileSync('gh', ['pr', 'view', url, '--json', 'headRefName', '-q', '.headRefName'], {
+    viewer =
+      execFileSync('gh', ['api', 'user', '-q', '.login'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 20_000,
+      }).trim() || null
+  } catch {
+    viewer = null
+  }
+  return viewer
+}
+
+/** A pull request's branch, author and state, asked of GitHub; null when `gh` cannot say. */
+export const pullRequestHead = (url: string): PullRequestHead | null => {
+  try {
+    const out = execFileSync('gh', ['pr', 'view', url, '--json', 'headRefName,author,state'], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 20_000,
     })
-    return out.trim() || null
+    const pr = JSON.parse(out) as { headRefName?: string; author?: { login?: string }; state?: string }
+    if (!pr.headRefName) return null
+    const me = ghLogin()
+    // Unknown who is signed in: treat it as the owner's, as before.
+    return { branch: pr.headRefName, mine: !me || pr.author?.login?.toLowerCase() === me.toLowerCase(), open: pr.state === 'OPEN' }
   } catch {
     return null
   }
+}
+
+/** The branch a checkout has out; null when detached or not a checkout. */
+export const currentBranch = (path: string): string | null => {
+  try {
+    return (
+      execFileSync('git', ['-C', path, 'branch', '--show-current'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() ||
+      null
+    )
+  } catch {
+    return null
+  }
+}
+
+const run = (file: string, args: string[]): Promise<void> =>
+  new Promise((resolve, reject) => {
+    execFile(file, args, { timeout: 10 * 60_000 }, (error, _out, stderr) =>
+      error ? reject(new Error(String(stderr).trim() || error.message)) : resolve(),
+    )
+  })
+
+/**
+ * Makes `dir` a checkout of `repo` with `branch` out, for Auto-fix when no worktree on this Mac has
+ * it (the session cloned into its scratchpad, or removed its worktree): a worktree of `base` when
+ * there is a checkout of the repository, else a shallow clone of that branch. Never blocks the server.
+ */
+export const makeAutofixCheckout = async (repo: string, branch: string, dir: string, base: string | null): Promise<void> => {
+  if (existsSync(dir)) {
+    rmSync(dir, { recursive: true, force: true })
+    if (base) await run('git', ['-C', base, 'worktree', 'prune']).catch(() => {})
+  }
+  mkdirSync(dirname(dir), { recursive: true })
+  if (!base) return run('gh', ['repo', 'clone', repo, dir, '--', '-q', '--depth', '1', '--branch', branch])
+  await run('git', ['-C', base, 'fetch', '-q', 'origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`])
+  const local = await run('git', ['-C', base, 'rev-parse', '-q', '--verify', `refs/heads/${branch}`]).then(
+    () => true,
+    () => false,
+  )
+  await run('git', ['-C', base, 'worktree', 'add', '-q', ...(local ? [dir, branch] : ['-b', branch, dir, `origin/${branch}`])])
+  // Its upstream, which `gh pr view` reads to find the pull request (set by hand: a single-branch
+  // clone does not fetch the branch by default, so `--track` refuses it).
+  await run('git', ['-C', dir, 'config', `branch.${branch}.remote`, 'origin'])
+  await run('git', ['-C', dir, 'config', `branch.${branch}.merge`, `refs/heads/${branch}`])
 }
 
 /**

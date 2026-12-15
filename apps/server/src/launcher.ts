@@ -16,7 +16,15 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Task, Workstream } from '@autopilot/contracts'
 import { checkoutFor, prepareWorkspace, type Checkouts } from './checkouts.ts'
-import { autofixCheckout, hasGitHubRemote, isGitCheckout, pullRequestBranch } from './git.ts'
+import {
+  autofixCheckout,
+  currentBranch,
+  hasGitHubRemote,
+  isGitCheckout,
+  makeAutofixCheckout,
+  pullRequestHead,
+  type PullRequestHead,
+} from './git.ts'
 import type { Paths } from './paths.ts'
 import type { OutboxItem, Service } from './service.ts'
 import { Screen } from './screen.ts'
@@ -72,8 +80,10 @@ export type LauncherOptions = {
    * none when the server owns its terminals itself, as in tests.
    */
   attach?: (() => Promise<{ running: Hosted[]; exited: { key: string; exitCode: number }[] }>) | null
-  /** The branch a pull request comes from, for finding the worktree it was opened from. */
-  prBranch?: (url: string) => string | null
+  /** A pull request's branch, author and state, for where Auto-fix starts and whether it should. */
+  pullRequest?: (url: string) => PullRequestHead | null
+  /** Makes a checkout with a pull request's branch out, when no worktree on this Mac has it. */
+  makeCheckout?: (repo: string, branch: string, dir: string, base: string | null) => Promise<void>
   log?: (message: string) => void
 }
 
@@ -97,7 +107,8 @@ const STUCK_AFTER_MS = 45_000
  */
 const AUTOFIX_CONSENT = /Before you start[\s\S]*Continue/
 const AUTOFIX_STARTED = /Spawned cloud autofix[^\n]*/g
-const AUTOFIX_FAILED = /Autofix PR failed[\s\S]*?(?=Esc\/Enter to close|$)/g
+const AUTOFIX_FAILED =
+  /(?:Autofix PR failed|Couldn't start autofix|A cloud autofix session is already running)[\s\S]*?(?=Esc\/Enter to close|esc to close|❯|$)/gi
 const AUTOFIX_SETTLE_MS = 60_000
 /** What Auto-fix is asked to do with a pull request. */
 const autofixAsk = (url: string) => `Keep ${url} green and answer its reviews. Never merge it.`
@@ -148,8 +159,15 @@ const sessionCwd = (transcript: string): string | null => {
 export const runningAutofix = (claudeHome: string, url: string): RunningAutofix[] => {
   const pr = /github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)/.exec(url)
   if (!pr) return []
+  return recordedAutofix(claudeHome)
+    .filter((r) => r.owner === pr[1]?.toLowerCase() && r.repo === pr[2]?.toLowerCase() && r.number === pr[3])
+    .map(({ owner: _o, repo: _r, number: _n, ...r }) => r)
+}
+
+/** Every Auto-fix Claude Code records as running on this Mac, with its pull request. */
+const recordedAutofix = (claudeHome: string): (RunningAutofix & { owner: string; repo: string; number: string })[] => {
   const projects = join(claudeHome, 'projects')
-  const found: RunningAutofix[] = []
+  const found: (RunningAutofix & { owner: string; repo: string; number: string })[] = []
   for (const project of entries(projects))
     for (const session of entries(join(projects, project)).filter((n) => !n.includes('.'))) {
       const dir = join(projects, project, session, 'remote-agents')
@@ -162,20 +180,16 @@ export const runningAutofix = (claudeHome: string, url: string): RunningAutofix[
           continue
         }
         const on = meta.remoteTaskMetadata
-        if (
-          meta.remoteTaskType === 'autofix-pr' &&
-          typeof meta.taskId === 'string' &&
-          typeof meta.sessionId === 'string' &&
-          String(on?.owner).toLowerCase() === pr[1]?.toLowerCase() &&
-          String(on?.repo).toLowerCase() === pr[2]?.toLowerCase() &&
-          String(on?.prNumber) === pr[3]
-        )
+        if (meta.remoteTaskType === 'autofix-pr' && typeof meta.taskId === 'string' && typeof meta.sessionId === 'string')
           found.push({
             task: meta.taskId,
             session,
             cloudSession: meta.sessionId,
             file,
             cwd: sessionCwd(join(projects, project, `${session}.jsonl`)),
+            owner: String(on?.owner).toLowerCase(),
+            repo: String(on?.repo).toLowerCase(),
+            number: String(on?.prNumber),
           })
       }
     }
@@ -238,7 +252,8 @@ export class Launcher {
       workspace: () => options.paths.workspace,
       place: null,
       attach: null,
-      prBranch: pullRequestBranch,
+      pullRequest: pullRequestHead,
+      makeCheckout: makeAutofixCheckout,
       log: () => {},
       ...options,
     }
@@ -572,39 +587,58 @@ export class Launcher {
   /**
    * Turns Claude Code's Auto-fix on for a pull request the session opened, or off (`stop`): on, a
    * cloud session watches its checks and reviews and pushes fixes, after this one ends too.
-   * Auto-fix starts from the checkout it is typed in, so it needs one of the pull request's
-   * repository. The session's own folder, once it is idle (a session that has ended is brought back
-   * for it, idle, as when you open it). A session that opened the pull request from a checkout of
-   * another repository: a short-lived Claude Code in that checkout, found by its remote and the pull
-   * request's branch. None found, or it does not start: the owner hears it, with what to do.
+   * `/autofix-pr` finds its pull request by the branch the folder it is typed in has out, and a
+   * Claude Code session runs one Auto-fix at a time. So it is typed into the task's own session
+   * (once it is idle; brought back if it ended) only when that folder has the pull request's branch
+   * out and runs no other Auto-fix. Otherwise a short-lived Claude Code starts it from a worktree
+   * with the branch out: one the session left, or one made for it (the session cloned into its
+   * scratchpad, or moved on to another branch). A pull request that is someone else's, or no longer
+   * open, gets none. When it does not start, the owner hears it, with what to do.
    */
   private autofix(taskId: string, url: string, stop: boolean): 'done' | 'defer' {
     if (stop) return this.stopAutofix(taskId, url)
-    const { service } = this.opts
+    const { service, claudeHome } = this.opts
     const live = this.live.get(taskId)
     const session = service.getTask(taskId).session
-    const repo = /github\.com\/([^/]+\/[^/]+)\/pull\//.exec(url)?.[1]
-    // A session that opened it from a checkout of another repository: Auto-fix starts from the
-    // worktree that has its branch out, without waiting on the session.
-    if (repo && session && !hasGitHubRemote(session.cwd, repo)) {
-      const branch = this.opts.prBranch(url)
-      const dir = branch ? autofixCheckout(repo, branch, this.clones(repo)) : null
-      if (dir) return this.autofixIn(taskId, url, dir)
-      this.autofixOff(
-        taskId,
-        url,
-        branch
-          ? `no worktree of ${repo} on this Mac has its branch ${branch} out, and the session's folder ${session.cwd} has no GitHub remote for it. Auto-fix starts from a checkout of the pull request's branch.`
-          : `GitHub did not say which branch it comes from (\`gh pr view\` failed), and the session's folder ${session.cwd} has no GitHub remote for ${repo}.`,
-      )
+    if (!session) return 'done'
+    const pr = /github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)/.exec(url)
+    const repo = pr ? `${pr[1]}/${pr[2]}` : null
+    const running = claudeHome ? runningAutofix(claudeHome, url) : []
+    if (running.length > 0) {
+      service.systemEvent(taskId, `Turned on Auto-fix for ${url}: it was already running (${cloudLinks(running)})`)
+      return 'done'
+    }
+    const head = this.opts.pullRequest(url)
+    if (head && !head.open) return 'done'
+    if (head && !head.mine) {
+      service.systemEvent(taskId, `Left Auto-fix off for ${url}: it is someone else's pull request`)
+      return 'done'
+    }
+    const ownFolder =
+      !repo ||
+      (hasGitHubRemote(session.cwd, repo) &&
+        (!head || currentBranch(session.cwd) === head.branch) &&
+        !(claudeHome && recordedAutofix(claudeHome).some((r) => r.session === session.id)))
+    if (!ownFolder) {
+      if (!head) {
+        this.autofixOff(
+          taskId,
+          url,
+          `GitHub did not say which branch it comes from (\`gh pr view\` failed), and the session's folder ${session.cwd} does not have it out.`,
+        )
+        return 'done'
+      }
+      const clones = this.clones(repo)
+      const found = autofixCheckout(repo, head.branch, clones)
+      if (found) return this.autofixIn(taskId, url, found)
+      this.prepareCheckout(taskId, url, repo, head.branch, [...clones, session.cwd])
       return 'done'
     }
     if (!live) {
-      if (!session) return 'done'
       service.resumeTask({ idempotencyKey: `autofix-resume-${session.id}-${Date.now()}`, id: taskId })
       return 'defer'
     }
-    if (session?.state !== 'idle') return 'defer'
+    if (session.state !== 'idle') return 'defer'
     // Answers wait until it is done; typed into its dialog, they would be lost.
     service.setSession(live.sessionId, { state: 'working' })
     this.driveAutofix(taskId, url, live, () => {
@@ -613,6 +647,30 @@ export class Launcher {
     live.pty.write(`/autofix-pr ${autofixAsk(url)}`)
     live.pty.write('\r')
     return 'done'
+  }
+
+  /**
+   * A worktree with the pull request's branch out, made in Autopilot's own folder from a checkout of
+   * the repository on this Mac (or a shallow clone when there is none), then Auto-fix from there.
+   */
+  private prepareCheckout(taskId: string, url: string, repo: string, branch: string, candidates: string[]): void {
+    const base = candidates.find((c) => hasGitHubRemote(c, repo)) ?? null
+    const dir = join(this.opts.paths.data, 'autofix', url.replace(/^https:\/\/github\.com\//, '').replace(/[^A-Za-z0-9]+/g, '-'))
+    // Made for an earlier try: a clone of its own, which no checkout's worktrees list.
+    if (currentBranch(dir) === branch && hasGitHubRemote(dir, repo)) {
+      this.autofixIn(taskId, url, dir)
+      return
+    }
+    this.opts.log(`autofix ${taskId}: making a checkout of ${repo} on ${branch} in ${dir}`)
+    this.opts.makeCheckout(repo, branch, dir, base).then(
+      () => this.autofixIn(taskId, url, dir),
+      (error: unknown) =>
+        this.autofixOff(
+          taskId,
+          url,
+          `no worktree on this Mac has its branch ${branch} out, and making one in ${dir} failed: ${error instanceof Error ? error.message : String(error)}`,
+        ),
+    )
   }
 
   /**
@@ -778,7 +836,7 @@ export class Launcher {
     this.opts.service.systemUpdate(
       taskId,
       'blocked',
-      `Auto-fix is not on for ${url}: ${why}\n\nNothing is fixing its checks or answering its reviews. Type \`/autofix-pr ${url}\` in Claude Code in a checkout of ${repo}, or set Auto-fix to Off in the task's properties, then reply here.`,
+      `Auto-fix is not on for ${url}: ${why}\n\nNothing is fixing its checks or answering its reviews. Type \`/autofix-pr ${url}\` in Claude Code in a checkout of ${repo} that has its branch out, or set Auto-fix to Off in the task's properties, then reply here.`,
     )
   }
 

@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { AttachLink, CreateTask, EditTask, PostUpdate, ReportSession } from '@autopilot/contracts'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { openDatabase } from '../src/db.ts'
+import type { PullRequestHead } from '../src/git.ts'
 import { Launcher, trustFolder, type Pty } from '../src/launcher.ts'
 import { resolvePaths } from '../src/paths.ts'
 import { Service } from '../src/service.ts'
@@ -15,12 +16,16 @@ afterEach(() => {
 
 /**
  * A launcher on fake terminals: what it types, and a way to draw on the last one's screen.
- * `spawned` is every Claude Code it starts, where and with what; `checkouts` and `prBranch` stand
- * in for this Mac's checkouts and GitHub.
+ * `spawned` is every Claude Code it starts, where and with what; `checkouts`, `pullRequest` and
+ * `makeCheckout` stand in for this Mac's checkouts and GitHub.
  */
 const autofixSession = async (
   key: string,
-  options: { checkouts?: Record<string, string>; prBranch?: (url: string) => string | null } = {},
+  options: {
+    checkouts?: Record<string, string>
+    pullRequest?: (url: string) => PullRequestHead | null
+    makeCheckout?: (repo: string, branch: string, dir: string, base: string | null) => Promise<void>
+  } = {},
 ) => {
   const dir = mkdtempSync(join(tmpdir(), 'ap-autofix-'))
   const service = new Service({ db: openDatabase(':memory:') })
@@ -48,7 +53,8 @@ const autofixSession = async (
     },
     self: { node: process.execPath, script: 'autopilot.js' },
     checkouts: () => ({ repos: options.checkouts ?? {}, fallback: null }),
-    prBranch: options.prBranch ?? (() => null),
+    pullRequest: options.pullRequest ?? (() => null),
+    makeCheckout: options.makeCheckout ?? (() => Promise.reject(new Error('no checkout in tests'))),
     claudeHome: join(dir, 'claude'),
   })
   const task = service.createTask(CreateTask.parse({ idempotencyKey: `${key}-00001`, title: 'Fix the retry bug' }))
@@ -85,6 +91,9 @@ const autofixSession = async (
   }
   return { service, launcher, task, cwd, typed, spawned, report, attach, draw, recordAutofix }
 }
+
+/** An open pull request of the owner's, from `branch`. */
+const mine = (branch: string): PullRequestHead => ({ branch, mine: true, open: true })
 
 const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, ...args], { stdio: 'ignore' })
 
@@ -291,7 +300,7 @@ describe('starting Claude Code', () => {
     const { clone, worktree } = acmeCheckout('fix-retry')
     const { service, launcher, task, cwd, spawned, report, attach, draw } = await autofixSession('elsewhere', {
       checkouts: { 'acme/api': clone },
-      prBranch: (url) => (url.endsWith('/42') ? 'fix-retry' : null),
+      pullRequest: (url) => (url.endsWith('/42') ? mine('fix-retry') : null),
     })
     // Still working: it does not wait on the session, whose folder is not where Auto-fix starts.
     report('working', 1)
@@ -310,6 +319,87 @@ describe('starting Claude Code', () => {
     expect(detail.updates.at(-1)).toMatchObject({ author: 'system', kind: 'event' })
     expect(detail.updates.at(-1)?.body).toContain(`Turned on Auto-fix for https://github.com/acme/api/pull/42 (started from ${worktree})`)
     expect(detail.band).toBe('running')
+  })
+
+  it('starts Auto-fix elsewhere when the session’s folder has another branch out, or already runs one', async () => {
+    const { clone, worktree } = acmeCheckout('fix-retry')
+    const { service, launcher, task, cwd, typed, spawned, report, attach, recordAutofix } = await autofixSession('other-branch', {
+      checkouts: { 'acme/api': clone },
+      pullRequest: (url) => (url.endsWith('/42') ? mine('fix-retry') : mine('claude/fix')),
+    })
+    git(cwd, 'remote', 'add', 'origin', 'git@github.com:acme/api.git')
+    git(cwd, 'checkout', '-q', '-b', 'claude/fix')
+    report('idle', 1)
+    // #42 is stacked on another branch than the one the session has out.
+    attach(1)
+    await launcher.drain()
+    expect(typed.filter((t) => t.startsWith('/autofix-pr'))).toEqual([])
+    expect(spawned.at(-1)?.cwd).toBe(worktree)
+
+    // #43 is on the session's branch, but the session already runs Auto-fix for another.
+    recordAutofix(41, 'rauto0041', service.getTask(task.id).session?.id ?? '', cwd)
+    attach(2, 43)
+    await launcher.drain()
+    expect(typed.filter((t) => t.startsWith('/autofix-pr'))).toEqual([])
+    expect(
+      service.getTask(task.id).updates.some((u) => u.body.includes('Auto-fix is not on for https://github.com/acme/api/pull/43')),
+    ).toBe(true)
+  })
+
+  it('makes a checkout with the branch out when no worktree has it, and starts Auto-fix there', async () => {
+    const { clone } = acmeCheckout('unrelated')
+    const made: { repo: string; branch: string; dir: string; base: string | null }[] = []
+    const { launcher, spawned, report, attach, draw, service, task } = await autofixSession('make', {
+      checkouts: { 'acme/api': clone },
+      pullRequest: () => mine('claude/changelog'),
+      makeCheckout: async (repo, branch, dir, base) => {
+        made.push({ repo, branch, dir, base })
+        mkdirSync(dir, { recursive: true })
+      },
+    })
+    report('working', 1)
+    attach(1)
+    await launcher.drain()
+    await vi.waitFor(() => expect(spawned).toHaveLength(2))
+    expect(made).toEqual([{ repo: 'acme/api', branch: 'claude/changelog', dir: expect.stringContaining('acme-api-pull-42'), base: clone }])
+    expect(spawned.at(-1)?.cwd).toBe(made[0]?.dir)
+    draw('\r\n ⎿  Spawned cloud autofix PR session on claude/changelog (PR #42)\r\n')
+    await vi.waitFor(() => expect(service.getTask(task.id).updates.at(-1)?.body).toContain('Turned on Auto-fix'))
+  })
+
+  it('leaves Auto-fix off for someone else’s pull request, and does not start a second one', async () => {
+    const { service, launcher, task, cwd, typed, spawned, report, attach, recordAutofix } = await autofixSession('theirs', {
+      pullRequest: (url) => ({ branch: 'gabe/feature', mine: false, open: !url.endsWith('/44') }),
+    })
+    git(cwd, 'remote', 'add', 'origin', 'git@github.com:acme/api.git')
+    report('idle', 1)
+    attach(1)
+    await launcher.drain()
+    expect(service.getTask(task.id).updates.map((u) => u.body)).toContain(
+      "Left Auto-fix off for https://github.com/acme/api/pull/42: it is someone else's pull request",
+    )
+    recordAutofix(43, 'rauto0043', 'elsewhere', cwd)
+    attach(2, 43)
+    await launcher.drain()
+    expect(service.getTask(task.id).updates.map((u) => u.body)).toContain(
+      'Turned on Auto-fix for https://github.com/acme/api/pull/43: it was already running (https://claude.ai/code/session_rauto0043)',
+    )
+    expect(typed.filter((t) => t.startsWith('/autofix-pr'))).toEqual([])
+    expect(spawned).toHaveLength(1)
+  })
+
+  it('hears at once when Auto-fix cannot start, instead of waiting a minute', async () => {
+    const { service, launcher, task, cwd, typed, report, attach, draw } = await autofixSession('cannot')
+    git(cwd, 'remote', 'add', 'origin', 'git@github.com:acme/api.git')
+    report('idle', 1)
+    attach(1)
+    await launcher.drain()
+    expect(typed.filter((t) => t.startsWith('/autofix-pr'))).toHaveLength(1)
+    draw(
+      '\r\n  Autofix PR\r\n  ✘ Couldn\'t start autofix: gh couldn\'t read the PR: no pull requests found for branch "x"\r\n\r\n  esc to close',
+    )
+    await vi.waitFor(() => expect(service.getTask(task.id).session?.state).toBe('idle'))
+    expect(service.getTask(task.id).updates.at(-1)?.body).toContain("Couldn't start autofix: gh couldn't read the PR")
   })
 
   it('keeps a finished session until the task closes, without holding a slot, and says so when a restart stranded a task', async () => {
