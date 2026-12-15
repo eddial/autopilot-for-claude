@@ -132,9 +132,11 @@ restarting or updating Autopilot does not stop them, and their Remote Control li
 When a session opens a pull request on GitHub, Autopilot turns on Claude Code's **Auto-fix** for
 it (`/autofix-pr`): a cloud session watches its checks and reviews and pushes fixes, and it never
 merges. It needs the Claude GitHub App on the repository. Auto-fix starts from a checkout of the
-pull request's branch: the session's own worktree, or, when the session opened the pull request
-from a checkout of another repository, the worktree on this Mac that has its branch out (Autopilot
-starts a short Claude Code there for it). The task's timeline says when Auto-fix went on; when it
+pull request's branch, and a Claude Code session runs one at a time: the session's own folder when
+it has that branch out and runs no other Auto-fix; otherwise the worktree on this Mac that has the
+branch out, or, when none does (the session cloned into its scratchpad), a worktree Autopilot makes
+for it in its own folder (`autofix/`). Autopilot starts a short Claude Code there for it. Someone
+else's pull request, or one already merged or closed, gets none. The task's timeline says when Auto-fix went on; when it
 cannot start, the task comes to you saying so, with what to do. To stop it, set **Auto-fix** to Off in the task's properties (it shows once a pull
 request is linked). Autopilot then has the Claude Code that started each pull request's Auto-fix
 stop it, which archives its cloud session, and the timeline says so once it has. When it cannot
